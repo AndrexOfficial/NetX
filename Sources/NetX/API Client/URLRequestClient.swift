@@ -365,7 +365,6 @@ extension URLRequestClient {
 
 extension URLRequestClient {
     
-    
     private func createURLRequest(router: APIConfiguration, isImageUpload: Bool = false, imageData: Data? = nil) async throws -> URLRequest {
         guard let baseURL = URL(string: router.baseURL.description) else {
             throw ErrorHandler.networkFailed(reason: .badUrl)
@@ -391,7 +390,8 @@ extension URLRequestClient {
             throw ErrorHandler.networkFailed(reason: .genericNetworkFailure)
         }
         
-        var urlRequest = URLRequest(url: url, cachePolicy: requestClientConfigurator.cachePolicy, timeoutInterval: requestClientConfigurator.timeoutInterval)
+        let newUrl = url.absoluteString.removingPercentEncoding ?? ""
+        var urlRequest = URLRequest(url: router.needsURLEncoding ? url : URL(string: newUrl.replacingOccurrences(of: " ", with: "%20"))!, cachePolicy: requestClientConfigurator.cachePolicy, timeoutInterval: requestClientConfigurator.timeoutInterval)
         urlRequest.httpMethod = router.urlMethod.rawValue
         
         // Start spinner

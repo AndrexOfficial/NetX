@@ -129,6 +129,13 @@ enum MockFitmentRouter: APIConfiguration {
         }
     }
     
+    var needsURLEncoding: Bool {
+        switch self {
+        default:
+            return true
+        }
+    }
+    
     var needsToPrintLogs: Bool {
         return true
     }

@@ -118,6 +118,13 @@ enum FitmentRouter: APIConfiguration {
         return true
     }
     
+    var needsURLEncoding: Bool {
+        switch self {
+        default:
+            return true
+        }
+    }
+    
     var needsToPrintLogs: Bool {
         return true
     }

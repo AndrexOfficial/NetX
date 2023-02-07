@@ -36,6 +36,7 @@ public protocol APIConfiguration {
     var bodyAsData: Data? { get }
     var urlMethod: HttpMethod { get }
     var needsToPrintLogs: Bool { get }
+    var needsURLEncoding: Bool { get }
     
     // Auth
     
