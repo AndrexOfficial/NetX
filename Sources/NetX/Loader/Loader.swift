@@ -82,7 +82,7 @@ final class Loader: UIView {
     private static let shared = Loader(frame: UIScreen.main.bounds)
     
     private var gradientLayer: CAGradientLayer = CAGradientLayer()
-    private var lottieView: AnimationView = AnimationView()
+    private var lottieView: LottieAnimationView = LottieAnimationView()
     
     private var invalidateCurrentHide: Bool = false
     private var isPresenting: Bool = false
@@ -134,7 +134,7 @@ final class Loader: UIView {
             backgroundColor = .clear
         }
         lottieView.bounds.size = CGSize(width: 100, height: 100)
-        lottieView.animation = Animation.named(loaderLottieConfigSafe.loaderName, bundle: .main)
+        lottieView.animation = LottieAnimation.named(loaderLottieConfigSafe.loaderName, bundle: .main)
         restart()
     }
     

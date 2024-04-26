@@ -6,10 +6,12 @@
 //
 
 import Foundation
+import EventSource
 
 public protocol URLRequestProtocol {
     func performURLRequest<T: Codable>(_ router: APIConfiguration, cacheId: String?, imageData: Data?) async throws -> T
     func performMockURLRequest<T: Codable>(jsonFileName: String) async throws -> T
+    func connectToSSE(router: APIConfiguration) async throws -> (ServerMessage?, Bool)
 }
 
 public class URLRequestClient: URLRequestProtocol {
@@ -45,21 +47,16 @@ public class URLRequestClient: URLRequestProtocol {
     private var reachability: Reachability?
     private(set) var isNetworkReachable: Bool = true
     
+    private let queue = DispatchQueue(label: "com.netx.queue")
+    
     // Retry
     private var retryDispatcher: [(retryCounter: Int, url: URL?)] = []
     
     // Spinner
-    private var spinnerRequestsDispatcher: [URL?] = [] {
-        didSet {
-            guard oldValue != spinnerRequestsDispatcher, spinnerRequestsDispatcher.isEmpty else { return }
-            
-            DispatchQueue.main.asyncAfter(deadline: DispatchTime.now() + 0.5, execute: {
-                Loader.hide()
-            })
-        }
-    }
+    private var spinnerRequestsDispatcher: [URL?] = []
     
     private var urlSession: URLSession = .shared
+    private var eventSource: EventSource?
     
     public func performURLRequest<T: Codable>(_ router: APIConfiguration, cacheId: String? = nil, imageData: Data? = nil) async throws -> T {
         var tmpURLRequest: URLRequest!
@@ -86,7 +83,7 @@ public class URLRequestClient: URLRequestProtocol {
             let requestSuccess: T = try await performURLRequestInternal(request: urlRequest, router: router, isImageUpload: isImageUpload)
             return requestSuccess
         } catch (let requestError) {
-            spinnerRequestsDispatcher = computeSpinner(pointUrl: urlRequest.url, router: router, computeType: .delete)
+            computeSpinner(pointUrl: urlRequest.url, router: router, computeType: .delete)
             throw requestError
         }
     }
@@ -205,7 +202,7 @@ public class URLRequestClient: URLRequestProtocol {
             // Cache any successfull request to disk.
             router.setCachedObject(modelToCache: decodedObject, cacheId: cacheId)
             // Compute Spinner
-            spinnerRequestsDispatcher = computeSpinner(pointUrl: request.url, router: router, computeType: .delete)
+            computeSpinner(pointUrl: request.url, router: router, computeType: .delete)
             
             let accessToken = httpResponse.allHeaderFields[HTTPHeaderField.authentication.rawValue] as? String
             router.setAuthToken(token: accessToken)
@@ -334,29 +331,33 @@ extension URLRequestClient {
 // MARK: Spinner
 
 extension URLRequestClient {
-    private func computeSpinner(pointUrl: URL?, router: APIConfiguration, computeType: ComputeDispatcherType) -> [URL?] {
-        var tmpUrlRequests = spinnerRequestsDispatcher
-        
-        guard let pointUrlSafe = pointUrl else {
-            return tmpUrlRequests
-        }
-        
-        switch computeType {
-        case .createOrEdit:
-            tmpUrlRequests.append(pointUrlSafe)
-        case .delete:
-            guard tmpUrlRequests.count > 0 else { return tmpUrlRequests }
-            let urlIndex = tmpUrlRequests.firstIndex(where: { $0 == pointUrlSafe }) ?? 0
-            tmpUrlRequests.remove(at: urlIndex)
-        }
-        
-        if tmpUrlRequests.count >= 1 {
-            if self.requestClientConfigurator.needsLoader, router.loaderLottieConfig != nil {
-                Loader.show(loaderLottieConfig: router.loaderLottieConfig)
+    private func computeSpinner(pointUrl: URL?, router: APIConfiguration, computeType: ComputeDispatcherType) {
+        queue.async {
+            var tmpUrlRequests = self.spinnerRequestsDispatcher
+            
+            guard let pointUrlSafe = pointUrl else {
+                return
             }
+            
+            switch computeType {
+            case .createOrEdit:
+                tmpUrlRequests.append(pointUrlSafe)
+            case .delete:
+                guard tmpUrlRequests.count > 0 else { return }
+                let urlIndex = tmpUrlRequests.firstIndex(where: { $0 == pointUrlSafe }) ?? 0
+                tmpUrlRequests.remove(at: urlIndex)
+            }
+            
+            if self.requestClientConfigurator.needsLoader, router.loaderLottieConfig != nil {
+                if !tmpUrlRequests.isEmpty {
+                    Loader.show(loaderLottieConfig: router.loaderLottieConfig)
+                } else {
+                    Loader.hide()
+                }
+            }
+            
+            self.spinnerRequestsDispatcher = tmpUrlRequests
         }
-        
-        return tmpUrlRequests
     }
 }
 
@@ -364,6 +365,7 @@ extension URLRequestClient {
 // MARK: Create URLRequest
 
 extension URLRequestClient {
+    
     
     private func createURLRequest(router: APIConfiguration, isImageUpload: Bool = false, imageData: Data? = nil) async throws -> URLRequest {
         guard let baseURL = URL(string: router.baseURL.description) else {
@@ -390,12 +392,11 @@ extension URLRequestClient {
             throw ErrorHandler.networkFailed(reason: .genericNetworkFailure)
         }
         
-        let newUrl = url.absoluteString.removingPercentEncoding ?? ""
-        var urlRequest = URLRequest(url: router.needsURLEncoding ? url : URL(string: newUrl.replacingOccurrences(of: " ", with: "%20"))!, cachePolicy: requestClientConfigurator.cachePolicy, timeoutInterval: requestClientConfigurator.timeoutInterval)
+        var urlRequest = URLRequest(url: url, cachePolicy: requestClientConfigurator.cachePolicy, timeoutInterval: requestClientConfigurator.timeoutInterval)
         urlRequest.httpMethod = router.urlMethod.rawValue
         
         // Start spinner
-        spinnerRequestsDispatcher = computeSpinner(pointUrl: urlRequest.url, router: router, computeType: .createOrEdit)
+        computeSpinner(pointUrl: urlRequest.url, router: router, computeType: .createOrEdit)
         
         if !isImageUpload {
             // HTTP Body
@@ -440,6 +441,112 @@ extension URLRequestClient {
             
         }
         return urlRequest
+    }
+}
+
+// MARK: SEE (Stream-Event Handling)
+
+extension URLRequestClient {
+
+    // Method to establish SSE connection
+    public func connectToSSE(router: APIConfiguration) async throws -> (ServerMessage?, Bool) {
+        guard let baseURL = URL(string: router.baseURL.description) else {
+            throw ErrorHandler.networkFailed(reason: .badUrl)
+        }
+        
+        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+        
+        if let path = router.path {
+            components = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)
+        }
+        
+        guard let url = components?.url else {
+            throw ErrorHandler.networkFailed(reason: .badUrl)
+        }
+        
+        let newUrl = url.absoluteString.removingPercentEncoding ?? ""
+        var urlRequest = URLRequest(url: router.needsURLEncoding ? url : URL(string: newUrl.replacingOccurrences(of: " ", with: "%20"))!, cachePolicy: requestClientConfigurator.cachePolicy, timeoutInterval: requestClientConfigurator.timeoutInterval)
+        
+        // Start spinner
+        computeSpinner(pointUrl: urlRequest.url, router: router, computeType: .createOrEdit)
+        
+        urlRequest.httpMethod = router.urlMethod.rawValue
+        
+        urlRequest.setHeaders(from: router, isImageUpload: false)
+        
+        // HTTP Body
+        if let body = router.body {
+            do {
+                urlRequest.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
+            } catch {
+                //
+            }
+        }
+        
+        self.eventSource = EventSource()
+        let dataTask = self.eventSource?.dataTask(for: urlRequest)
+        
+        if let dataTask {
+            for await event in dataTask.events() {
+                switch event {
+                case .open:
+                    print("Connection was opened.")
+                case .error(let error):
+                    throw error
+                case .message(let message):
+                    // Stop spinner
+                    computeSpinner(pointUrl: urlRequest.url, router: router, computeType: .delete)
+                    return (message, false)
+                case .closed:
+                    print("Connection was closed.")
+                    return (nil, true)
+                }
+            }
+        }
+
+//        let task = URLSession.shared.dataTask(with: urlRequest) { [weak self] data, response, error in
+//            guard let self = self, error == nil else {
+//                onError(error ?? URLError(.badServerResponse))
+//                return
+//            }
+//
+//            if let data = data, let dataString = String(data: data, encoding: .utf8) {
+//                self.parseSSEData(router: router, urlRequest: urlRequest, dataString: dataString, onEventReceived: onEventReceived)
+//            }
+//        }
+//        task.resume()
+        
+        return (nil, false)
+    }
+
+    // Method to parse SSE data
+    private func parseSSEData<T: Codable>(router: APIConfiguration, urlRequest: URLRequest, dataString: String, onEventReceived: (_ sseData: T?, _ streamClosed: Bool) -> Void) {
+        let events = dataString.components(separatedBy: "\n\n")
+        for event in events {
+            let lines = event.components(separatedBy: "\n")
+            for line in lines {
+                if !line.contains("data: [DONE]") {
+                    if line.hasPrefix("data:") {
+                        let dataValue = String(line.dropFirst("data:".count))
+                        if let jsonData = dataValue.data(using: .utf8) {
+                            do {
+                                let decodedObject = try JSONDecoder().decode(T.self, from: jsonData)
+                                onEventReceived(decodedObject, false)
+                                // Stop spinner
+                                computeSpinner(pointUrl: urlRequest.url, router: router, computeType: .delete)
+                            } catch {
+                                onEventReceived(nil, true)
+                                print("Error decoding JSON: \(error)")
+                            }
+                        }
+                    }
+                } else {
+                    onEventReceived(nil, true)
+                    // Stop spinner
+                    computeSpinner(pointUrl: urlRequest.url, router: router, computeType: .delete)
+                }
+            }
+        }
     }
 }
 

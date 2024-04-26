@@ -13,7 +13,7 @@ public enum ErrorHandler: Error {
         case applicativeFailureString(message: String, statusCode: String)
         case applicativeFailureInt(message: String, statusCode: Int)
         case genericFailed(error: Error, statusCode: Int)
-        case serviceError(title: String, message: String, statusCode: Int?)
+        case serviceError(title: String, message: String, statusCode: Int?, exceptionCode: String?)
         case genericNetworkFailure
         case badUrl
         case missingData
@@ -74,7 +74,7 @@ extension ErrorHandler: LocalizedError {
 extension ErrorHandler.NetworkFailureReason {
     var title: String {
         switch self {
-        case .serviceError(let title, _, _):
+        case .serviceError(let title, _, _, _):
             return title
         default:
             return "alert_title".localized
@@ -89,7 +89,7 @@ extension ErrorHandler.NetworkFailureReason {
             return message
         case .invalidParameters(let error), .jsonParsingError(let error), .networkError(let error):
             return error.localizedDescription
-        case .serviceError(_, let message, _):
+        case .serviceError(_, let message, _, _):
             return message
         case .connectionAbsent:
             return "no_internet_connection".localized
@@ -151,7 +151,7 @@ extension ErrorHandler.NetworkFailureReason {
             return description.hashValue
         case .applicativeFailureInt(_, let statusCode):
             return statusCode
-        case .serviceError(_, _, let statusCode):
+        case .serviceError(_, _, let statusCode, _):
             return statusCode ?? 500
         default:
             return 0
