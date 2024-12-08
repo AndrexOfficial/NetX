@@ -28,6 +28,9 @@ public struct MultipartFormData {
     /// Array of file fields
     private(set) var files: [File] = []
     
+    /// Public initializer
+    public init() {}
+    
     /// Add a text field to the form-data
     mutating public func addField(key: String, value: String) {
         fields.append(Field(key: key, value: value))
