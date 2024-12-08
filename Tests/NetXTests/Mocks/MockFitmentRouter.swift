@@ -85,6 +85,13 @@ enum MockFitmentRouter: APIConfiguration {
         }
     }
     
+    var multipartFormDataBody: MultipartFormData? {
+        switch self {
+        default:
+            return nil
+        }
+    }
+    
     var encodedBody: [String : String]? {
         switch self {
         default:

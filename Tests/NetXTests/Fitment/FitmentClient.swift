@@ -23,7 +23,7 @@ final class FitmentClient: FitmentFetchable {
     }
     
     func getFitment(car: String) async throws -> FitmentModel {
-        try await networkManager.performURLRequest(FitmentRouter.getFitment(car: car), cacheId: nil, imageData: nil)
+        try await networkManager.performURLRequest(FitmentRouter.getFitment(car: car), cacheId: nil)
     }
     
     func getFitmentMocked() async throws -> FitmentModel {
@@ -31,6 +31,6 @@ final class FitmentClient: FitmentFetchable {
     }
     
     func mockedServer<T: Codable>(path: String) async throws -> T {
-        try await networkManager.performURLRequest(MockFitmentRouter.mockedServer(path: path), cacheId: nil, imageData: nil)
+        try await networkManager.performURLRequest(MockFitmentRouter.mockedServer(path: path), cacheId: nil)
     }
 }

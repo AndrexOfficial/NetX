@@ -23,6 +23,7 @@ public enum ErrorHandler: Error {
         case invalidParameters(Error)
         case jsonParsingError(Error)
         case networkError(Error)
+        case missingMultipartData
     }
 
     case generic(message: String)

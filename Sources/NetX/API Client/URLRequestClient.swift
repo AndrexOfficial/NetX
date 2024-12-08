@@ -9,9 +9,9 @@ import Foundation
 import EventSource
 
 public protocol URLRequestProtocol {
-    func performURLRequest<T: Codable>(_ router: APIConfiguration, cacheId: String?, imageData: Data?) async throws -> T
+    func performURLRequest<T: Codable>(_ router: APIConfiguration, cacheId: String?) async throws -> T
     func performMockURLRequest<T: Codable>(jsonFileName: String) async throws -> T
-    func connectToSSE(router: APIConfiguration) async throws -> (ServerMessage?, Bool)
+    func connectToSSE(router: APIConfiguration) async throws -> (EVEvent?, Bool)
 }
 
 public class URLRequestClient: URLRequestProtocol {
@@ -58,10 +58,10 @@ public class URLRequestClient: URLRequestProtocol {
     private var urlSession: URLSession = .shared
     private var eventSource: EventSource?
     
-    public func performURLRequest<T: Codable>(_ router: APIConfiguration, cacheId: String? = nil, imageData: Data? = nil) async throws -> T {
+    public func performURLRequest<T: Codable>(_ router: APIConfiguration, cacheId: String? = nil) async throws -> T {
         var tmpURLRequest: URLRequest!
         do {
-            let computedURLRequest = try await createURLRequest(router: router, isImageUpload: imageData != nil, imageData: imageData)
+            let computedURLRequest = try await createURLRequest(router: router)
             tmpURLRequest = computedURLRequest
         } catch (let urlRequestFailure) {
             throw urlRequestFailure
@@ -69,8 +69,7 @@ public class URLRequestClient: URLRequestProtocol {
         do {
             let requestPerformerResults: T = try await urlRequestPerformer(
                 urlRequest: tmpURLRequest,
-                router: router,
-                isImageUpload: imageData != nil
+                router: router
             )
             return requestPerformerResults
         } catch (let requestPerformerError) {
@@ -78,9 +77,9 @@ public class URLRequestClient: URLRequestProtocol {
         }
     }
     
-    private func urlRequestPerformer<T: Codable>(urlRequest: URLRequest, router: APIConfiguration, isImageUpload: Bool) async throws -> T {
+    private func urlRequestPerformer<T: Codable>(urlRequest: URLRequest, router: APIConfiguration) async throws -> T {
         do {
-            let requestSuccess: T = try await performURLRequestInternal(request: urlRequest, router: router, isImageUpload: isImageUpload)
+            let requestSuccess: T = try await performURLRequestInternal(request: urlRequest, router: router)
             return requestSuccess
         } catch (let requestError) {
             computeSpinner(pointUrl: urlRequest.url, router: router, computeType: .delete)
@@ -99,7 +98,7 @@ public class URLRequestClient: URLRequestProtocol {
     
     // MARK: - Perform remote API call
     
-    private func performURLRequestInternal<T: Codable>(request: URLRequest, router: APIConfiguration, cacheId: String? = nil, isImageUpload: Bool) async throws -> T {
+    private func performURLRequestInternal<T: Codable>(request: URLRequest, router: APIConfiguration, cacheId: String? = nil) async throws -> T {
         do {
             // Start request response timer
             let startTime = DispatchTime.now().uptimeNanoseconds
@@ -141,7 +140,7 @@ public class URLRequestClient: URLRequestProtocol {
                                     throw ErrorHandler(urlResponse: response, data: data, error: ErrorHandler.networkFailed(reason: .genericNetworkFailure))
                                 }
                                 var requestNewHeaders = request
-                                requestNewHeaders.setHeaders(from: router, isImageUpload: isImageUpload)
+                                requestNewHeaders.setHeaders(from: router, isMultipartFormData: router.multipartFormDataBody != nil)
                                 let retryResults: T = try await retryLoopDispatcher(request: requestNewHeaders, router: router)
                                 return retryResults
                             } else {
@@ -363,25 +362,22 @@ extension URLRequestClient {
 
 
 // MARK: Create URLRequest
-
 extension URLRequestClient {
-    
-    
-    private func createURLRequest(router: APIConfiguration, isImageUpload: Bool = false, imageData: Data? = nil) async throws -> URLRequest {
+    private func createURLRequest(
+        router: APIConfiguration
+    ) async throws -> URLRequest {
         guard let baseURL = URL(string: router.baseURL.description) else {
             throw ErrorHandler.networkFailed(reason: .badUrl)
         }
         
+        // Build URL components
         var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
-        
         if let path = router.path {
             components = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)
         }
-        
         if let encodedPath = router.encodedPath {
             components?.percentEncodedPath.append(encodedPath)
         }
-        
         if let parameters = router.urlParameters {
             components?.queryItems = parameters.sorted { $0.0 < $1.0 }.map { URLQueryItem(name: $0.key, value: $0.value) }
             let percentEncodedQuery = components?.percentEncodedQuery
@@ -392,64 +388,59 @@ extension URLRequestClient {
             throw ErrorHandler.networkFailed(reason: .genericNetworkFailure)
         }
         
+        // Create URLRequest
         var urlRequest = URLRequest(url: url, cachePolicy: requestClientConfigurator.cachePolicy, timeoutInterval: requestClientConfigurator.timeoutInterval)
         urlRequest.httpMethod = router.urlMethod.rawValue
         
         // Start spinner
         computeSpinner(pointUrl: urlRequest.url, router: router, computeType: .createOrEdit)
         
-        if !isImageUpload {
-            // HTTP Body
+        // Set HTTP body
+        if let multipartFormData = router.multipartFormDataBody {
+            // Generate boundary for multipart requests
+            let boundary = UUID().uuidString
+            urlRequest.setMultipartFormDataBody(formData: multipartFormData, boundary: boundary)
+            
+            // Set multipart headers
+            urlRequest.setHeaders(from: router, isMultipartFormData: router.multipartFormDataBody != nil, boundary: boundary)
+        } else {
             if let body = router.body {
                 do {
                     urlRequest.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
                 } catch {
                     throw ErrorHandler.networkFailed(reason: .jsonParsingError(error))
                 }
-            }
-            
-            if let encodedBody = router.encodedBody {
+            } else if let encodedBody = router.encodedBody {
                 var requestBodyComponents = URLComponents()
                 requestBodyComponents.setQueryItems(with: encodedBody)
                 urlRequest.httpBody = requestBodyComponents.query?.data(using: .utf8)
-            }
-            
-            if let bodyAsData = router.bodyAsData {
+            } else if let bodyAsData = router.bodyAsData {
                 urlRequest.httpBody = bodyAsData
             }
-        } else {
-            // HTTP Body for multipart requests
-            let boundary = UUID().uuidString
-            let mimeType = imageData?.mimeType ?? "image/jpeg"
-            let fileName = "\(boundary).jpeg"
-            let fieldName = "file"
             
-            if let imageData {
-                let multipartFormDict = [fieldName: (imageData, filename: fileName)]
-                urlRequest.setMultipartFormDataBody(params: multipartFormDict, boundary: boundary, mimeType: mimeType)
-            }
-            
-            urlRequest.setHeaders(from: router, isImageUpload: isImageUpload, boundary: boundary)
+            // Set standard headers
+            urlRequest.setHeaders(from: router, isMultipartFormData: router.multipartFormDataBody != nil)
         }
         
-        if !isImageUpload {
-            urlRequest.setHeaders(from: router, isImageUpload: isImageUpload)
-        }
-        
+        // Log details if needed
         if router.needsToPrintLogs {
-            print("URLRequest created for \(router.path ?? ""):\nRequest Method: \(urlRequest.httpMethod ?? "")\nRequest Headers: \(urlRequest.allHTTPHeaderFields?.description ?? "")\nRequest Body: \(String(data: urlRequest.httpBody ?? Data(), encoding: .utf8) ?? "")")
-            
+            print("""
+            URLRequest created for \(router.path ?? ""):
+            Request Method: \(urlRequest.httpMethod ?? "")
+            Request Headers: \(urlRequest.allHTTPHeaderFields?.description ?? "")
+            Request Body: \(router.multipartFormDataBody != nil ? "[Multipart Form Data]" : (String(data: urlRequest.httpBody ?? Data(), encoding: .utf8) ?? ""))
+            """)
         }
+        
         return urlRequest
     }
 }
 
 // MARK: SEE (Stream-Event Handling)
-
 extension URLRequestClient {
 
     // Method to establish SSE connection
-    public func connectToSSE(router: APIConfiguration) async throws -> (ServerMessage?, Bool) {
+    public func connectToSSE(router: APIConfiguration) async throws -> (EVEvent?, Bool) {
         guard let baseURL = URL(string: router.baseURL.description) else {
             throw ErrorHandler.networkFailed(reason: .badUrl)
         }
@@ -472,7 +463,7 @@ extension URLRequestClient {
         
         urlRequest.httpMethod = router.urlMethod.rawValue
         
-        urlRequest.setHeaders(from: router, isImageUpload: false)
+        urlRequest.setHeaders(from: router, isMultipartFormData: false)
         
         // HTTP Body
         if let body = router.body {
@@ -484,69 +475,29 @@ extension URLRequestClient {
         }
         
         self.eventSource = EventSource()
-        let dataTask = self.eventSource?.dataTask(for: urlRequest)
+        let dataTask = await self.eventSource?.dataTask(for: urlRequest)
         
         if let dataTask {
-            for await event in dataTask.events() {
+            for await event in await dataTask.events() {
                 switch event {
                 case .open:
                     print("Connection was opened.")
                 case .error(let error):
+                    computeSpinner(pointUrl: urlRequest.url, router: router, computeType: .delete)
                     throw error
-                case .message(let message):
+                case .event(let event):
                     // Stop spinner
                     computeSpinner(pointUrl: urlRequest.url, router: router, computeType: .delete)
-                    return (message, false)
+                    return (event, false)
                 case .closed:
+                    computeSpinner(pointUrl: urlRequest.url, router: router, computeType: .delete)
                     print("Connection was closed.")
                     return (nil, true)
                 }
             }
         }
-
-//        let task = URLSession.shared.dataTask(with: urlRequest) { [weak self] data, response, error in
-//            guard let self = self, error == nil else {
-//                onError(error ?? URLError(.badServerResponse))
-//                return
-//            }
-//
-//            if let data = data, let dataString = String(data: data, encoding: .utf8) {
-//                self.parseSSEData(router: router, urlRequest: urlRequest, dataString: dataString, onEventReceived: onEventReceived)
-//            }
-//        }
-//        task.resume()
         
         return (nil, false)
-    }
-
-    // Method to parse SSE data
-    private func parseSSEData<T: Codable>(router: APIConfiguration, urlRequest: URLRequest, dataString: String, onEventReceived: (_ sseData: T?, _ streamClosed: Bool) -> Void) {
-        let events = dataString.components(separatedBy: "\n\n")
-        for event in events {
-            let lines = event.components(separatedBy: "\n")
-            for line in lines {
-                if !line.contains("data: [DONE]") {
-                    if line.hasPrefix("data:") {
-                        let dataValue = String(line.dropFirst("data:".count))
-                        if let jsonData = dataValue.data(using: .utf8) {
-                            do {
-                                let decodedObject = try JSONDecoder().decode(T.self, from: jsonData)
-                                onEventReceived(decodedObject, false)
-                                // Stop spinner
-                                computeSpinner(pointUrl: urlRequest.url, router: router, computeType: .delete)
-                            } catch {
-                                onEventReceived(nil, true)
-                                print("Error decoding JSON: \(error)")
-                            }
-                        }
-                    }
-                } else {
-                    onEventReceived(nil, true)
-                    // Stop spinner
-                    computeSpinner(pointUrl: urlRequest.url, router: router, computeType: .delete)
-                }
-            }
-        }
     }
 }
 

@@ -32,6 +32,7 @@ public protocol APIConfiguration {
     var customHeaders: [(String, String)]? { get }
     var urlParameters: [String: String]? { get }
     var body: [String: Any]? { get }
+    var multipartFormDataBody: MultipartFormData? { get }
     var encodedBody: [String: String]? { get }
     var bodyAsData: Data? { get }
     var urlMethod: HttpMethod { get }
