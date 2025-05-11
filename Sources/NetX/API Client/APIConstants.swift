@@ -21,6 +21,9 @@ public enum HTTPHeaderField: String {
     case acceptType = "Accept"
     case connection = "Connection"
     case userAgent = "User-Agent"
+    case authToken = "x-auth-token"
+    case apiKey = "x-api-key"
+    case appLanguage = "x-app-language"
 }
 
 // HTTP Values

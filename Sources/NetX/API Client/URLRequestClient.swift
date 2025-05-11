@@ -53,7 +53,12 @@ public class URLRequestClient: URLRequestProtocol {
     private var retryDispatcher: [(retryCounter: Int, url: URL?)] = []
     
     // Spinner
-    private var spinnerRequestsDispatcher: [URL?] = []
+    private var spinnerRequestsDispatcher: [URL?] = [] {
+        didSet {
+            guard spinnerRequestsDispatcher.isEmpty else { return }
+            Loader.hide()
+        }
+    }
     
     private var urlSession: URLSession = .shared
     private var eventSource: EventSource?
@@ -206,6 +211,7 @@ public class URLRequestClient: URLRequestProtocol {
             let accessToken = httpResponse.allHeaderFields[HTTPHeaderField.authentication.rawValue] as? String
             router.setAuthToken(token: accessToken)
             
+            print("URLRequest created and success and completed for: \(request.url?.absoluteString ?? "no url")")
             return decodedObject
         } catch (let decodingError) {
             if router.needsToPrintLogs {
@@ -343,8 +349,9 @@ extension URLRequestClient {
                 tmpUrlRequests.append(pointUrlSafe)
             case .delete:
                 guard tmpUrlRequests.count > 0 else { return }
-                let urlIndex = tmpUrlRequests.firstIndex(where: { $0 == pointUrlSafe }) ?? 0
-                tmpUrlRequests.remove(at: urlIndex)
+                if let urlIndex = tmpUrlRequests.firstIndex(where: { $0 == pointUrlSafe }) {
+                    tmpUrlRequests.remove(at: urlIndex)
+                }
             }
             
             if self.requestClientConfigurator.needsLoader, router.loaderLottieConfig != nil {
