@@ -1,6 +1,6 @@
 //
 //  URLRequestClient.swift
-//  NetworkManagerAsyncAwait
+//  NetX
 //
 //  Created by Mapelli, Andrea Maria on 21/09/22.
 //
@@ -14,7 +14,7 @@ public protocol URLRequestProtocol {
     func connectToSSE(router: APIConfiguration) async throws -> (EVEvent?, Bool)
 }
 
-public class URLRequestClient: URLRequestProtocol {
+public actor URLRequestClient: URLRequestProtocol {
     
     public static let shared = URLRequestClient(requestClientConfigurator: RequestClientConfigurator(urlSession: .shared,
                                                                                                      needsLoader: true,
@@ -23,7 +23,7 @@ public class URLRequestClient: URLRequestProtocol {
                                                                                                      timeoutInterval: 30.0,
                                                                                                      cachePolicy: .useProtocolCachePolicy))
     
-    private var requestClientConfigurator = RequestClientConfigurator()
+    private let requestClientConfigurator: RequestClientConfigurator
     
     /// Reachability + Init
     public init(requestClientConfigurator: RequestClientConfigurator) {
@@ -31,24 +31,36 @@ public class URLRequestClient: URLRequestProtocol {
         self.urlSession = requestClientConfigurator.urlSession
         
         do {
-            reachability = try Reachability()
-            try reachability?.startNotifier()
+            let reachability = try Reachability()
+            self.reachability = reachability
             
-            reachability?.whenReachable = { _ in
-                self.isNetworkReachable = true
+            // Start notifier
+            try reachability.startNotifier()
+            
+            // Set updated blocks with weak self to avoid retain cycles
+            // Using Task to bridge to actor isolation
+            reachability.whenReachable = { [weak self] _ in
+                Task { [weak self] in
+                    await self?.setNetworkReachable(true)
+                }
             }
             
-            reachability?.whenUnreachable = { _ in
-                self.isNetworkReachable = false
+            reachability.whenUnreachable = { [weak self] _ in
+                Task { [weak self] in
+                    await self?.setNetworkReachable(false)
+                }
             }
         } catch {}
     }
     
+    // Mutable state protected by actor
     private var reachability: Reachability?
-    private(set) var isNetworkReachable: Bool = true
+    public private(set) var isNetworkReachable: Bool = true
     
-    private let queue = DispatchQueue(label: "com.netx.queue")
-    
+    private func setNetworkReachable(_ reachable: Bool) {
+        self.isNetworkReachable = reachable
+    }
+
     // Retry
     private var retryDispatcher: [(retryCounter: Int, url: URL?)] = []
     
@@ -56,169 +68,174 @@ public class URLRequestClient: URLRequestProtocol {
     private var spinnerRequestsDispatcher: [URL?] = [] {
         didSet {
             guard spinnerRequestsDispatcher.isEmpty else { return }
+            // Loader interaction is MainActor bound, handled internally by Loader.hide/show
             Loader.hide()
         }
     }
     
-    private var urlSession: URLSession = .shared
+    private let urlSession: URLSession
     private var eventSource: EventSource?
     
+    // Performance: Shared JSONDecoder to avoid expensive recreation.
+    // Thread safety: Each actor instance has its own decoder and formatter.
+    // Since actor methods are serialized, this decoder is not accessed concurrently.
+    private let jsonDecoder: JSONDecoder = {
+        let decoder = JSONDecoder()
+        
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSZ"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .iso8601)
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        
+        decoder.dateDecodingStrategy = .formatted(formatter)
+        return decoder
+    }()
+    
     public func performURLRequest<T: Codable>(_ router: APIConfiguration, cacheId: String? = nil) async throws -> T {
-        var tmpURLRequest: URLRequest!
+        // Enforce concurrency safety by ensuring we don't start unnecessary tasks if cancelled (Swift 6 future proof)
+        try Task.checkCancellation()
+        
+        let tmpURLRequest: URLRequest
         do {
-            let computedURLRequest = try await createURLRequest(router: router)
-            tmpURLRequest = computedURLRequest
-        } catch (let urlRequestFailure) {
-            throw urlRequestFailure
+            tmpURLRequest = try await createURLRequest(router: router)
+        } catch {
+            throw error
         }
+        
         do {
-            let requestPerformerResults: T = try await urlRequestPerformer(
-                urlRequest: tmpURLRequest,
-                router: router
-            )
-            return requestPerformerResults
-        } catch (let requestPerformerError) {
-            throw requestPerformerError
+            return try await urlRequestPerformer(urlRequest: tmpURLRequest, router: router)
+        } catch {
+            throw error
         }
     }
     
     private func urlRequestPerformer<T: Codable>(urlRequest: URLRequest, router: APIConfiguration) async throws -> T {
         do {
-            let requestSuccess: T = try await performURLRequestInternal(request: urlRequest, router: router)
-            return requestSuccess
-        } catch (let requestError) {
+            return try await performURLRequestInternal(request: urlRequest, router: router)
+        } catch {
             computeSpinner(pointUrl: urlRequest.url, router: router, computeType: .delete)
-            throw requestError
+            throw error
         }
     }
     
     public func performMockURLRequest<T: Codable>(jsonFileName: String) async throws -> T {
-        do {
-            let mockedRequestSuccess: T = try await performMockURLRequestInternal(fileName: jsonFileName)
-            return mockedRequestSuccess
-        } catch (let mockedRequestError) {
-            throw mockedRequestError
-        }
+        try await performMockURLRequestInternal(fileName: jsonFileName)
     }
     
     // MARK: - Perform remote API call
     
     private func performURLRequestInternal<T: Codable>(request: URLRequest, router: APIConfiguration, cacheId: String? = nil) async throws -> T {
+        // Start request response timer
+        let startTime = DispatchTime.now().uptimeNanoseconds
+        
+        let data: Data
+        let response: URLResponse
+        
         do {
-            // Start request response timer
-            let startTime = DispatchTime.now().uptimeNanoseconds
-            
             // perform asyc/await URLRequest
-            let (data, response) = try await urlSession.data(for: request)
-            
-            let elapsedNanoseconds = DispatchTime.now().uptimeNanoseconds - startTime
-            
-            if router.needsToPrintLogs {
-                log(for: router, response: (response as? HTTPURLResponse), responseTime: (TimeInterval(elapsedNanoseconds)/1e9), data: data, error: nil)
-            }
-            
-            guard let httpResponse = response as? HTTPURLResponse else {
-                throw ErrorHandler.networkFailed(reason: .genericNetworkFailure)
-            }
-            
-            if httpResponse.isResponseInSequence(sequence: router.successStatusCodes) {
-                do {
-                    let decodedResponse: T = try await urlRequestSuccessSanitizer(request: request, httpResponse: httpResponse, responseTime: (TimeInterval(elapsedNanoseconds)/1e9), data: data, router: router)
-                    return decodedResponse
-                } catch (let sanitizerError) {
-                    throw sanitizerError
-                }
-            } else {
-                // we call the retry because of an error
-                if httpResponse.statusCode == 401 {
-                    if checkTokenIsValid(router: router) {
-                        guard requestClientConfigurator.needsRetry else {
-                            throw ErrorHandler(urlResponse: response, data: data, error: ErrorHandler.networkFailed(reason: .genericNetworkFailure))
-                        }
-                        let retryResults: T = try await retryLoopDispatcher(request: request, router: router)
-                        return retryResults
-                    } else {
-                        do {
-                            let refreshTokenIsValid = try await performRefreshToken(router: router)
-                            if refreshTokenIsValid {
-                                guard requestClientConfigurator.needsRetry else {
-                                    throw ErrorHandler(urlResponse: response, data: data, error: ErrorHandler.networkFailed(reason: .genericNetworkFailure))
-                                }
-                                var requestNewHeaders = request
-                                requestNewHeaders.setHeaders(from: router, isMultipartFormData: router.multipartFormDataBody != nil)
-                                let retryResults: T = try await retryLoopDispatcher(request: requestNewHeaders, router: router)
-                                return retryResults
-                            } else {
-                                throw ErrorHandler(urlResponse: response, data: data, error: ErrorHandler.networkFailed(reason: .expiredToken))
-                            }
-                        } catch {
-                            throw ErrorHandler(urlResponse: response, data: data, error: error)
-                        }
-                    }
-                } else if httpResponse.statusCode >= 500 {
+            (data, response) = try await urlSession.data(for: request)
+        } catch {
+            throw error
+        }
+        
+        let elapsedNanoseconds = DispatchTime.now().uptimeNanoseconds - startTime
+        let responseTime = TimeInterval(elapsedNanoseconds) / 1e9
+        
+        if router.needsToPrintLogs {
+            log(for: router, response: response as? HTTPURLResponse, responseTime: responseTime, data: data, error: nil)
+        }
+        
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw ErrorHandler.networkFailed(reason: .genericNetworkFailure)
+        }
+        
+        if httpResponse.isResponseInSequence(sequence: router.successStatusCodes) {
+            return try await urlRequestSuccessSanitizer(request: request, httpResponse: httpResponse, responseTime: responseTime, data: data, router: router, cacheId: cacheId)
+        } else {
+            // Error handling & Retry logic
+            if httpResponse.statusCode == 401 {
+                if checkTokenIsValid(router: router) {
                     guard requestClientConfigurator.needsRetry else {
                         throw ErrorHandler(urlResponse: response, data: data, error: ErrorHandler.networkFailed(reason: .genericNetworkFailure))
                     }
-                    let retryResult: T = try await retryLoopDispatcher(request: request, router: router)
-                    return retryResult
+                    return try await retryLoopDispatcher(request: request, router: router)
+                } else {
+                    do {
+                        let refreshTokenIsValid = try await performRefreshToken(router: router)
+                        if refreshTokenIsValid {
+                            guard requestClientConfigurator.needsRetry else {
+                                throw ErrorHandler(urlResponse: response, data: data, error: ErrorHandler.networkFailed(reason: .genericNetworkFailure))
+                            }
+                            var requestNewHeaders = request
+                            requestNewHeaders.setHeaders(from: router, isMultipartFormData: router.multipartFormDataBody != nil)
+                            return try await retryLoopDispatcher(request: requestNewHeaders, router: router)
+                        } else {
+                            throw ErrorHandler(urlResponse: response, data: data, error: ErrorHandler.networkFailed(reason: .expiredToken))
+                        }
+                    } catch {
+                        throw ErrorHandler(urlResponse: response, data: data, error: error)
+                    }
                 }
-                
-                // fallback
-                throw ErrorHandler(urlResponse: response, data: data, error: ErrorHandler.networkFailed(reason: .genericNetworkFailure))
+            } else if httpResponse.statusCode >= 500 {
+                guard requestClientConfigurator.needsRetry else {
+                    throw ErrorHandler(urlResponse: response, data: data, error: ErrorHandler.networkFailed(reason: .genericNetworkFailure))
+                }
+                return try await retryLoopDispatcher(request: request, router: router)
             }
-        } catch (let urlRequestErrorCatched) {
-            throw urlRequestErrorCatched
+            
+            // fallback
+            throw ErrorHandler(urlResponse: response, data: data, error: ErrorHandler.networkFailed(reason: .genericNetworkFailure))
         }
     }
     
     // MARK: - Perform mock API call
     
     private func performMockURLRequestInternal<T: Codable>(fileName: String) async throws -> T {
+        let startTime = DispatchTime.now().uptimeNanoseconds
+        let mockedDataResponse = try await performMockAPIFromJSON(fileName)
+        let elapsedNanoseconds = DispatchTime.now().uptimeNanoseconds - startTime
+        
         do {
-            let startTime = DispatchTime.now().uptimeNanoseconds
-            let mockedDataResponse = try await performMockAPIFromJSON(fileName)
-            let elapsedNanoseconds = DispatchTime.now().uptimeNanoseconds - startTime
-            
-            do {
-                let decodedObject = try JSONDecoder().decode(T.self, from: mockedDataResponse)
-                log(for: nil, response: nil, responseTime: (TimeInterval(elapsedNanoseconds)/1e9), data: mockedDataResponse, error: nil)
-                return decodedObject
-            }
-            catch (let decodingError) {
-                log(for: nil, response: nil, responseTime: (TimeInterval(elapsedNanoseconds)/1e9), data: mockedDataResponse, error: decodingError)
-                throw ErrorHandler.networkFailed(reason: .genericNetworkFailure)
-            }
-        } catch (let mockApiError) {
-            throw mockApiError
+            let decodedObject = try jsonDecoder.decode(T.self, from: mockedDataResponse)
+            log(for: nil, response: nil, responseTime: TimeInterval(elapsedNanoseconds) / 1e9, data: mockedDataResponse, error: nil)
+            return decodedObject
+        } catch {
+            log(for: nil, response: nil, responseTime: TimeInterval(elapsedNanoseconds) / 1e9, data: mockedDataResponse, error: error)
+            throw ErrorHandler.networkFailed(reason: .genericNetworkFailure)
         }
     }
     
     private func urlRequestSuccessSanitizer<T: Codable>(request: URLRequest, httpResponse: HTTPURLResponse, responseTime: TimeInterval?, data: Data, router: APIConfiguration, cacheId: String? = nil) async throws -> T {
         do {
             var tmpData = data
+            // Optimization: avoid data copy if not needed
             if data.isEmpty, let emptyJson = "{}".data(using: .utf8) {
                 tmpData = emptyJson
             }
-            let jsonDecoder = JSONDecoder()
-            jsonDecoder.dateDecodingStrategy = .formatted(.iso8601Full)
+            
             let decodedObject = try jsonDecoder.decode(T.self, from: tmpData)
             
             // Cache any successfull request to disk.
             router.setCachedObject(modelToCache: decodedObject, cacheId: cacheId)
+            
             // Compute Spinner
             computeSpinner(pointUrl: request.url, router: router, computeType: .delete)
             
-            let accessToken = httpResponse.allHeaderFields[HTTPHeaderField.authentication.rawValue] as? String
-            router.setAuthToken(token: accessToken)
-            
-            print("URLRequest created and success and completed for: \(request.url?.absoluteString ?? "no url")")
-            return decodedObject
-        } catch (let decodingError) {
-            if router.needsToPrintLogs {
-                print("• Storage • -> something wrong: \(decodingError)")
-                log(for: router, response: httpResponse, responseTime: responseTime, data: data, error: decodingError)
+            if let accessToken = httpResponse.allHeaderFields[HTTPHeaderField.authentication.rawValue] as? String {
+                router.setAuthToken(token: accessToken)
             }
-            throw ErrorHandler.networkFailed(reason: .jsonParsingError(decodingError))
+            
+            if router.needsToPrintLogs {
+                print("URLRequest created and success and completed for: \(request.url?.absoluteString ?? "no url")")
+            }
+            return decodedObject
+        } catch {
+            if router.needsToPrintLogs {
+                print("• Storage • -> something wrong: \(error)")
+                log(for: router, response: httpResponse, responseTime: responseTime, data: data, error: error)
+            }
+            throw ErrorHandler.networkFailed(reason: .jsonParsingError(error))
         }
     }
 }
@@ -227,22 +244,12 @@ public class URLRequestClient: URLRequestProtocol {
 
 extension URLRequestClient {
     private func performRefreshToken(router: APIConfiguration) async throws -> Bool {
-        do {
-            guard let oldTokenSafe = router.authToken else {
-                throw ErrorHandler.networkFailed(reason: .missingOldToken)
-            }
-            return try await router.refreshToken(oldToken: oldTokenSafe)
-        } catch (let refreshTokenError) {
-            throw refreshTokenError
+        guard let oldTokenSafe = router.authToken else {
+            throw ErrorHandler.networkFailed(reason: .missingOldToken)
         }
+        return try await router.refreshToken(oldToken: oldTokenSafe)
     }
     
-    // Perform refresh token call and then we will retry
-    // ?? Potrebbe entrare x volte a fare la refreshToken
-    // Possiamo fare check del JWT usando Date().now e il expDate del JWT
-    // let jwt = JWTManager.default.decode(jwtToken: jwtToken)
-    // dateNow > expDate --> JWT Expired else JWT Valid
-    // Se scaduto faccio la refreshToken con try await e aspetto il result, poi continuo con la retry della urlRequest
     private func checkTokenIsValid(router: APIConfiguration) -> Bool {
         return router.isTokenValid(token: router.authToken)
     }
@@ -252,82 +259,60 @@ extension URLRequestClient {
 
 extension URLRequestClient {
     private func retryLoopDispatcher<T: Codable>(request: URLRequest, router: APIConfiguration) async throws -> T {
-        // Perform x attempts, and retry on any failure
-        do {
-            let retryCountForRequest = retryDispatcher.first(where: { $0.url == request.url })?.retryCounter ?? 0
-            // for _ in retryCountForRequest..<(requestClientConfigurator.retryLimit - 1) {
-            for _ in stride(from: retryCountForRequest, to: requestClientConfigurator.retryLimit, by: 1) {
-                do {
-                    let retryResults: T = try await retry(urlRequest: request, router: router)
-                    return retryResults
-                } catch {
-                    print(error)
-                    continue
-                }
+        let retryCountForRequest = retryDispatcher.first(where: { $0.url == request.url })?.retryCounter ?? 0
+        
+        for _ in stride(from: retryCountForRequest, to: requestClientConfigurator.retryLimit, by: 1) {
+            do {
+                return try await retry(urlRequest: request, router: router)
+            } catch {
+                if router.needsToPrintLogs { print(error) }
+                continue
             }
-            
-            // final attempt, will throw an error if it fails
-            let retryResults: T = try await retry(urlRequest: request, router: router)
-            return retryResults
-        } catch (let retryErrorCatched) {
-            throw retryErrorCatched
         }
+        
+        // final attempt
+        return try await retry(urlRequest: request, router: router)
     }
     
     private func retry<T: Codable>(urlRequest: URLRequest, router: APIConfiguration, cacheId: String? = nil) async throws -> T {
-        do {
-            // modify or append new retry item
-            retryDispatcher = computeRetryDispatcher(url: urlRequest.url, computeType: .createOrEdit)
-            
-            // Start request response timer
-            let startTime = DispatchTime.now().uptimeNanoseconds
-            
-            // perform asyc/await URLRequest
-            let (data, response) = try await urlSession.data(for: urlRequest)
-            
-            let elapsedNanoseconds = DispatchTime.now().uptimeNanoseconds - startTime
-            
-            if router.needsToPrintLogs {
-                log(for: router, response: (response as? HTTPURLResponse), responseTime: (TimeInterval(elapsedNanoseconds)/1e9), data: data, error: nil)
-                
-                print("HTTP Request Retried: \((response as? HTTPURLResponse)?.statusCode ?? 0)\nRetry count: \(retryDispatcher.first(where: { $0.url == urlRequest.url })?.retryCounter ?? 0)\nRequest: \(urlRequest.url?.description ?? "")")
-            }
-            if let httpResponse = response as? HTTPURLResponse,
-               httpResponse.isResponseInSequence(sequence: router.successStatusCodes) {
-                do {
-                    let decodedResponse: T = try await urlRequestSuccessSanitizer(request: urlRequest, httpResponse: httpResponse, responseTime: (TimeInterval(elapsedNanoseconds)/1e9), data: data, router: router)
-                    retryDispatcher = computeRetryDispatcher(url: urlRequest.url, computeType: .delete)
-                    return decodedResponse
-                } catch (let sanitizerError) {
-                    throw sanitizerError
-                }
-            } else {
-                throw ErrorHandler(urlResponse: response, data: data, error: ErrorHandler.networkFailed(reason: .genericNetworkFailure))
-            }
-        } catch (let retryError) {
-            throw retryError
+        // modify or append new retry item
+        computeRetryDispatcher(url: urlRequest.url, computeType: .createOrEdit)
+        
+        let startTime = DispatchTime.now().uptimeNanoseconds
+        
+        let (data, response) = try await urlSession.data(for: urlRequest)
+        
+        let elapsedNanoseconds = DispatchTime.now().uptimeNanoseconds - startTime
+        
+        if router.needsToPrintLogs {
+            log(for: router, response: response as? HTTPURLResponse, responseTime: TimeInterval(elapsedNanoseconds) / 1e9, data: data, error: nil)
+            print("HTTP Request Retried: \((response as? HTTPURLResponse)?.statusCode ?? 0)\nRetry count: \(retryDispatcher.first(where: { $0.url == urlRequest.url })?.retryCounter ?? 0)\nRequest: \(urlRequest.url?.description ?? "")")
+        }
+        
+        if let httpResponse = response as? HTTPURLResponse,
+           httpResponse.isResponseInSequence(sequence: router.successStatusCodes) {
+            let decodedResponse: T = try await urlRequestSuccessSanitizer(request: urlRequest, httpResponse: httpResponse, responseTime: TimeInterval(elapsedNanoseconds) / 1e9, data: data, router: router)
+            computeRetryDispatcher(url: urlRequest.url, computeType: .delete)
+            return decodedResponse
+        } else {
+            throw ErrorHandler(urlResponse: response, data: data, error: ErrorHandler.networkFailed(reason: .genericNetworkFailure))
         }
     }
     
-    private func computeRetryDispatcher(url: URL?, computeType: ComputeDispatcherType) -> [(retryCounter: Int, url: URL?)] {
-        guard let urlSafe = url else { return [] }
-        var tmpRetryDispatcher = retryDispatcher
+    // Actor handles synchronization, no need for locks/queues
+    private func computeRetryDispatcher(url: URL?, computeType: ComputeDispatcherType) {
+        guard let urlSafe = url else { return }
         
         switch computeType {
         case .createOrEdit:
-            if let retryIndex = tmpRetryDispatcher.firstIndex(where: { $0.url == urlSafe }) {
-                tmpRetryDispatcher[retryIndex] = ((retryDispatcher[retryIndex].retryCounter) + 1, urlSafe)
+            if let retryIndex = retryDispatcher.firstIndex(where: { $0.url == urlSafe }) {
+                retryDispatcher[retryIndex] = (retryDispatcher[retryIndex].retryCounter + 1, urlSafe)
             } else {
-                tmpRetryDispatcher.append((1, urlSafe))
+                retryDispatcher.append((1, urlSafe))
             }
-            
-            return tmpRetryDispatcher
         case .delete:
-            if let retryIndex = tmpRetryDispatcher.firstIndex(where: { $0.url == urlSafe }) {
-                tmpRetryDispatcher.remove(at: retryIndex)
-                return tmpRetryDispatcher
-            } else {
-                return tmpRetryDispatcher
+            if let retryIndex = retryDispatcher.firstIndex(where: { $0.url == urlSafe }) {
+                retryDispatcher.remove(at: retryIndex)
             }
         }
     }
@@ -337,32 +322,25 @@ extension URLRequestClient {
 
 extension URLRequestClient {
     private func computeSpinner(pointUrl: URL?, router: APIConfiguration, computeType: ComputeDispatcherType) {
-        queue.async {
-            var tmpUrlRequests = self.spinnerRequestsDispatcher
-            
-            guard let pointUrlSafe = pointUrl else {
-                return
+        guard let pointUrlSafe = pointUrl else { return }
+        
+        switch computeType {
+        case .createOrEdit:
+            spinnerRequestsDispatcher.append(pointUrlSafe)
+        case .delete:
+            guard !spinnerRequestsDispatcher.isEmpty else { return }
+            if let urlIndex = spinnerRequestsDispatcher.firstIndex(where: { $0 == pointUrlSafe }) {
+                spinnerRequestsDispatcher.remove(at: urlIndex)
             }
-            
-            switch computeType {
-            case .createOrEdit:
-                tmpUrlRequests.append(pointUrlSafe)
-            case .delete:
-                guard tmpUrlRequests.count > 0 else { return }
-                if let urlIndex = tmpUrlRequests.firstIndex(where: { $0 == pointUrlSafe }) {
-                    tmpUrlRequests.remove(at: urlIndex)
-                }
+        }
+        
+        // Logic to show/hide loader
+        if requestClientConfigurator.needsLoader, router.loaderLottieConfig != nil {
+            if !spinnerRequestsDispatcher.isEmpty {
+                Loader.show(loaderLottieConfig: router.loaderLottieConfig)
+            } else {
+                Loader.hide()
             }
-            
-            if self.requestClientConfigurator.needsLoader, router.loaderLottieConfig != nil {
-                if !tmpUrlRequests.isEmpty {
-                    Loader.show(loaderLottieConfig: router.loaderLottieConfig)
-                } else {
-                    Loader.hide()
-                }
-            }
-            
-            self.spinnerRequestsDispatcher = tmpUrlRequests
         }
     }
 }
@@ -530,6 +508,8 @@ extension URLRequestClient {
 
 extension URLRequestClient {
     private func log(for request: APIConfiguration?, response: HTTPURLResponse?, responseTime: TimeInterval?, data: Data?, error: Error?) {
+        // Optimization: Don't construct log string if we are not going to print/log it
+        // However, this log function is only called if router.needsToPrintLogs is true or if error occurs
         
         let urlString = response?.url?.absoluteString ?? ""
         let statusCode = response?.statusCode
@@ -537,8 +517,7 @@ extension URLRequestClient {
         let rawResponse = data?.rawResponse ?? response?.description
         let formattedResponseTime = evaluateResponseTime(responseTime: responseTime)
         
-        var info = """
-        """
+        var info = ""
         info.append("URL: \(urlString)\n")
         if responseTime != nil {
             info.append("RESPONSE TIME: \(formattedResponseTime)\n")
@@ -624,13 +603,4 @@ extension URLResponse {
         }
         return nil
     }
-}
-
-extension DateFormatter {
-    static let iso8601Full: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSZ"
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        return formatter
-    }()
 }
