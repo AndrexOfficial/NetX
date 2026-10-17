@@ -1,32 +1,15 @@
 {
+  "originHash" : "e91999ee18c255a378cf942cc79e5d6179d7012c3384de79111b91f806c0cd10",
   "pins" : [
-    {
-      "identity" : "cache",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/hyperoslo/Cache",
-      "state" : {
-        "revision" : "ad6abdf2a3a866288a7dad2c4e13379406002a81",
-        "version" : "6.2.0"
-      }
-    },
-    {
-      "identity" : "eventsource",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/Recouse/EventSource.git",
-      "state" : {
-        "revision" : "29725a88b527ff7545a2c81936b5b1a2daa8c0c2",
-        "version" : "0.1.2"
-      }
-    },
     {
       "identity" : "lottie-ios",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/airbnb/lottie-ios",
       "state" : {
-        "revision" : "fe4c6fe3a0aa66cdeb51d549623c82ca9704b9a5",
-        "version" : "4.5.0"
+        "revision" : "f4db77d7feacba0c2360b84a40c38a6ce8ff399d",
+        "version" : "4.6.1"
       }
     }
   ],
-  "version" : 2
+  "version" : 3
 }

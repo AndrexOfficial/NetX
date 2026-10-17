@@ -1,60 +1,79 @@
 //
 //  ErrorConverter.swift
-//  CYCL-e Around
+//  NetX
 //
 //  Created by Mapelli, Andrea Maria on 20/09/22.
 //
 
 import Foundation
 
-extension ErrorHandler {
+extension NetXError {
 
-    init(urlResponse: URLResponse?, data: Data?, error: Error?) {
-        if let errorData = data,
-           let serviceError = try? JSONDecoder().decode(ServiceErrorResponse.self, from: errorData),
-           let errorMessage = serviceError.reason,
-            let statusCode = urlResponse?.getStatusCode() {
-            let title = "app_failure_generic_error".localized
-            self = .networkFailed(
-                reason: .serviceError(
-                    title: title,
-                    message: errorMessage,
-                    statusCode: statusCode,
-                    exceptionCode: nil
+    /// Builds the most descriptive error possible out of a failed exchange.
+    ///
+    /// Resolution order:
+    /// 1. a JSON payload following a known error envelope (`reason` / `message` / `error_description` / `detail`...)
+    /// 2. the transport `error`, normalized through ``NetXError/map(_:)-swift.type.method``
+    /// 3. the HTTP status code (`429` → ``NetworkFailureReason/rateLimited(retryAfter:statusCode:)``, anything else →
+    ///    ``NetworkFailureReason/unacceptableStatusCode(statusCode:data:)``)
+    public init(urlResponse: URLResponse?, data: Data?, error: (any Error)?) {
+        let httpResponse = urlResponse as? HTTPURLResponse
+        let statusCode = httpResponse?.statusCode
+
+        if let data, !data.isEmpty {
+            if let serviceError = try? JSONDecoder().decode(ServiceErrorResponse.self, from: data),
+               let message = serviceError.bestMessage {
+                self = .networkFailed(
+                    reason: .serviceError(
+                        title: serviceError.bestTitle ?? "alert_title".localized,
+                        message: message,
+                        statusCode: statusCode,
+                        exceptionCode: serviceError.exceptionCode ?? serviceError.sfccErrors?.errorCode
+                    )
                 )
-            )
-        } else if let jsonDic = data?.toJSON() as? [String: Any],
-                  let jsonData = try? JSONSerialization.data(withJSONObject: jsonDic, options: .prettyPrinted),
-                  let decoded = try? JSONSerialization.jsonObject(with: jsonData, options: []),
-                  let dic = decoded as? [String: Any] {
-            let errorCode: Int
-            
-            if let statusCodeString = dic["status"] as? String,
-               let statusCode = Int(statusCodeString) {
-                errorCode = statusCode
-            } else if let statusCode = urlResponse?.getStatusCode() {
-                errorCode = statusCode
-            } else {
-                errorCode = 500
+                return
             }
-            
-            let title = (dic["error"] as? String) == nil ? (dic["error"] as? String) : (dic["error"] as? String)
-            let errorTitle: String = title ?? "app_failure_generic_error".localized
-            let message = (dic["error_description"] as? String) == nil ? (dic["message"] as? String) : (dic["error_description"] as? String)
-            let errorMessage: String = message ?? "app_failure_generic_error".localized
-            let exceptionCode = dic["exceptionCode"] as? String
-            self = .networkFailed(reason: .serviceError(title: errorTitle,
-                                                        message: errorMessage,
-                                                        statusCode: errorCode,
-                                                        exceptionCode: exceptionCode))
-        } else if let error = error {
-            if (error as NSError).code == -1009 /* NO INTERNET */ {
-                self = .networkFailed(reason: .connectionAbsent)
-            } else {
-                self = .networkFailed(reason: .genericFailed(error: error, statusCode: (error as NSError).code))
+
+            if let dictionary = data.toJSON() as? [String: Any],
+               let message = (dictionary["error_description"] as? String)
+                ?? (dictionary["message"] as? String)
+                ?? (dictionary["detail"] as? String)
+                ?? (dictionary["error"] as? String) {
+                let errorCode: Int
+                if let statusCodeString = dictionary["status"] as? String, let parsed = Int(statusCodeString) {
+                    errorCode = parsed
+                } else if let statusCodeInt = dictionary["status"] as? Int {
+                    errorCode = statusCodeInt
+                } else {
+                    errorCode = statusCode ?? 500
+                }
+
+                let title = (dictionary["error"] as? String).flatMap { $0 == message ? nil : $0 }
+                    ?? (dictionary["title"] as? String)
+                    ?? "alert_title".localized
+                self = .networkFailed(reason: .serviceError(title: title,
+                                                            message: message,
+                                                            statusCode: errorCode,
+                                                            exceptionCode: dictionary["exceptionCode"] as? String))
+                return
             }
-        } else {
-            self = .networkFailed(reason: .genericNetworkFailure)
         }
+
+        if let error {
+            self = NetXError.map(error)
+            return
+        }
+
+        if let statusCode {
+            if statusCode == 429 {
+                let retryAfter = RetryPolicy.parseRetryAfter(httpResponse?.value(forHTTPHeaderField: HTTPHeaderField.retryAfter.rawValue))
+                self = .networkFailed(reason: .rateLimited(retryAfter: retryAfter, statusCode: statusCode))
+            } else {
+                self = .networkFailed(reason: .unacceptableStatusCode(statusCode: statusCode, data: data))
+            }
+            return
+        }
+
+        self = .networkFailed(reason: .genericNetworkFailure)
     }
 }

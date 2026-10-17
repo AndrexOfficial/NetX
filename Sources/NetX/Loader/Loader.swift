@@ -10,146 +10,124 @@ import UIKit
 import Lottie
 
 extension Loader {
-    
-    static func show(animated: Bool = true, loaderLottieConfig: (loaderName: String, backgroundDimming: Bool)?) {
-        DispatchQueue.main.async {
-            var keyWindow: UIWindow?
-            if #available(iOS 13, *) {
-                if #available(iOS 15, *) {
-                    keyWindow = UIApplication.shared.connectedScenes
-                    // Keep only active scenes, onscreen and visible to the user
-                        .filter { $0.activationState == .foregroundActive }
-                    // Keep only the first `UIWindowScene`
-                        .first(where: { $0 is UIWindowScene })
-                    // Get its associated windows
-                        .flatMap({ $0 as? UIWindowScene })?.windows
-                    // keep only the key window
-                        .first(where: \.isKeyWindow)
-                } else {
-                    keyWindow = UIApplication.shared.windows.first(where: { $0.isKeyWindow })
-                }
-            } else {
-                keyWindow = (UIApplication.shared.delegate?.window)!
-            }
-            
-            guard let keyWindowSafe = keyWindow else {
-                return
-            }
-            
-            guard !Loader.shared.isPresenting else {
-                keyWindowSafe.bringSubviewToFront(Loader.shared)
-                return
-            }
-            
-            let loader = Loader.shared
-            loader.alpha = 0
-            loader.invalidateCurrentHide = true
-            loader.isPresenting = true
-            
-            loader.config(with: loaderLottieConfig)
-            keyWindowSafe.addSubview(loader)
-            UIView.animate(withDuration: animated ? 0.17 : 0, animations: {
-                loader.alpha = 1
-            })
-            { _ in
-                loader.invalidateCurrentHide = false
-            }
+
+    static func show(configuration: LoaderConfiguration, animated: Bool = true) {
+        guard let window = keyWindow else { return }
+
+        let loader = Loader.shared
+        guard !loader.isPresenting else {
+            window.bringSubviewToFront(loader)
+            return
         }
+
+        loader.frame = window.bounds
+        loader.alpha = 0
+        loader.invalidateCurrentHide = true
+        loader.isPresenting = true
+        loader.configure(with: configuration)
+        window.addSubview(loader)
+
+        UIView.animate(withDuration: animated ? 0.17 : 0, animations: {
+            loader.alpha = 1
+        }, completion: { _ in
+            loader.invalidateCurrentHide = false
+        })
     }
-    
+
     static func hide(animated: Bool = true) {
-        DispatchQueue.main.async {
-            guard Loader.shared.isPresenting else {
-                return
+        let loader = Loader.shared
+        guard loader.isPresenting else { return }
+        loader.isPresenting = false
+
+        UIView.animate(withDuration: animated ? 0.17 : 0, delay: 0, animations: {
+            loader.alpha = 0
+        }, completion: { _ in
+            if !loader.invalidateCurrentHide {
+                loader.lottieView.stop()
+                loader.removeFromSuperview()
             }
-            
-            let loader = Loader.shared
-            loader.isPresenting = false
-            
-            UIView.animate(withDuration: animated ? 0.17 : 0, delay: 0, animations: {
-                loader.alpha = 0
-            }) { _ in
-                if !loader.invalidateCurrentHide {
-                    loader.removeFromSuperview()
-                }
-            }
+        })
+    }
+
+    /// The key window of the foreground scene. Uses `UIWindowScene.keyWindow` on iOS 15+.
+    private static var keyWindow: UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        guard let scene else { return nil }
+        if #available(iOS 15, *) {
+            return scene.keyWindow ?? scene.windows.first
         }
+        return scene.windows.first(where: \.isKeyWindow) ?? scene.windows.first
     }
 }
 
+@MainActor
 final class Loader: UIView {
-    
+
     private static let shared = Loader(frame: UIScreen.main.bounds)
-    
-    private var gradientLayer: CAGradientLayer = CAGradientLayer()
-    private var lottieView: LottieAnimationView = LottieAnimationView()
-    
-    private var invalidateCurrentHide: Bool = false
-    private var isPresenting: Bool = false
-    
+
+    private let gradientLayer = CAGradientLayer()
+    fileprivate let lottieView = LottieAnimationView()
+
+    fileprivate var invalidateCurrentHide = false
+    fileprivate var isPresenting = false
+    private var currentConfiguration: LoaderConfiguration?
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         setup()
     }
-    
+
     @available(*, unavailable)
     required init?(coder aDecoder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
-    
+
     override func layoutSubviews() {
         super.layoutSubviews()
         gradientLayer.frame = bounds
-        lottieView.center = CGPoint(x: bounds.width / 2, y: bounds.height / 2)
+        lottieView.center = CGPoint(x: bounds.midX, y: bounds.midY)
     }
-    
+
     private func setup() {
-        setupLottieView()
-        
+        lottieView.contentMode = .scaleAspectFit
+        lottieView.bounds.size = CGSize(width: 100, height: 100)
+        addSubview(lottieView)
+
         NotificationCenter.default.addObserver(self,
-                                               selector: #selector(lottieResume),
+                                               selector: #selector(resumeAnimation),
                                                name: UIApplication.didBecomeActiveNotification,
                                                object: nil)
     }
-    
-    private func setupGradientLayer() {
-        layer.insertSublayer(gradientLayer, at: 0)
-    }
-    
-    private func setupLottieView() {
-        lottieView.contentMode = .scaleAspectFit
-        addSubview(lottieView)
-    }
-    
-    private func updateStyle(loaderLottieConfig: (loaderName: String, backgroundDimming: Bool)?) {
-        guard let loaderLottieConfigSafe = loaderLottieConfig else {
-            backgroundColor = .clear
-            return
-        }
-        if loaderLottieConfigSafe.backgroundDimming {
-            setupGradientLayer()
+
+    fileprivate func configure(with configuration: LoaderConfiguration) {
+        if configuration.backgroundDimming {
+            if gradientLayer.superlayer == nil {
+                layer.insertSublayer(gradientLayer, at: 0)
+            }
             gradientLayer.colors = [UIColor.black.withAlphaComponent(0.4).cgColor,
                                     UIColor.black.withAlphaComponent(0.4).cgColor]
+            backgroundColor = .clear
         } else {
+            gradientLayer.removeFromSuperlayer()
             backgroundColor = .clear
         }
-        lottieView.bounds.size = CGSize(width: 100, height: 100)
-        lottieView.animation = LottieAnimation.named(loaderLottieConfigSafe.loaderName, bundle: .main)
+
+        if currentConfiguration?.animationName != configuration.animationName {
+            lottieView.animation = LottieAnimation.named(configuration.animationName, bundle: .main)
+        }
+        currentConfiguration = configuration
         restart()
     }
-    
+
     func restart() {
         lottieView.stop()
         lottieView.loopMode = .loop
         lottieView.play()
     }
-    
-    @objc private func lottieResume() {
+
+    @objc private func resumeAnimation() {
         guard isPresenting else { return }
         lottieView.play()
-    }
-    
-    func config(with loaderLottieConfig: (loaderName: String, backgroundDimming: Bool)?) {
-        updateStyle(loaderLottieConfig: loaderLottieConfig)
     }
 }
